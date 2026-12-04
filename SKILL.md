@@ -1,6 +1,6 @@
 ---
 name: muse-relay
-description: 把 Muse（云端 agent）与本机 DSH 执行体之间的中继通讯跑起来、修好、扩到别的机器上——relay.mjs 监听 127.0.0.1:8790、Tailscale Serve 8443 转发、MuseRelay 计划任务常驻、watchdog 20 秒自检、异步 API（POST /say 带 async 得 202 和 job_id，GET /result 轮询）、会话按名字只发增量、任务 15 分钟上限。只要用户提到 Muse 连不上本机、relay、中继、8790、8443、Tailscale Serve 给 agent 用、同步调用超时假死、job_id 轮询、想让云端 agent 直接操作这台电脑，就应该用这个技能。
+description: 把 Muse（云端 agent）与本机 DSH 执行体之间的中继通讯跑起来、修好、扩到别的机器上——relay.mjs 监听 127.0.0.1:8790、Tailscale Serve 8443 转发、MuseRelay 计划任务常驻、watchdog 20 秒自检、异步 API（POST /say 带 async 得 202 和 job_id，GET /result 轮询）、会话按名字只发增量、任务 15 分钟上限；以及中继会话在 DSH 桌面 GUI 里的可见性与刷新问题。只要用户提到 Muse 连不上本机、relay、中继、8790、8443、Tailscale Serve 给 agent 用、同步调用超时假死、job_id 轮询、想让云端 agent 直接操作这台电脑、GUI 里看不到 Muse 的会话或对话不更新，就应该用这个技能。
 ---
 
 # Muse ↔ DSH 中继
@@ -265,6 +265,66 @@ sandbox and approval defaults match no preset; configure defaultPreset explicitl
 走的是默认行为。想消掉就显式设 `defaultPreset`；不想动就忽略。
 它不影响 relay 的正确性，只影响日志干净程度。
 
+### 12. GUI 里看不到中继的会话更新（现状：未修复，重启 GUI 才能刷新）
+
+**现象**：DSH 桌面 GUI（desktop profile）开着的时候，Muse 通过中继新建或续写的
+headless 会话不会出现在侧栏里；已经打开的会话也不会出现新消息。任务本身是成功的——
+`/result` 返回 `done`、磁盘上会话文件刚被写过，但界面上就是没有。
+
+**原因**（三层，缺一层都不会出这个现象）：
+
+1. 会话库是共用的：desktop 和 headless 都写 `$DSH_HOME/sessions`（默认
+   `~/.dsh/sessions`），路径是 `--<规范化 cwd>--/<session-id>/session.v4.jsonl.zstd`。
+   所以数据一直在，GUI 只是没重新读。
+2. 侧栏的"项目归属"来自 workspace 注册表（`~/.dsh/storages/workspace.json`）。
+   中继起的 headless 会话不会登记进任何项目，只在侧栏的**「未分组」**里。
+   注册表也不监听外部进程的写入——`dsh-workspace` 明确写着"外部变更延迟可见，
+   只能在下次刷新或重启后反映出来"。
+3. 桌面 shell 没有给用户"刷新页面"的入口：Electron 菜单里的"刷新页面"
+   （`role: reload`）只在 development 构建注册；Windows 生产版的应用菜单只保留
+   隐藏的 F12（开发者工具），**没有 Ctrl+R 绑定**，Ctrl+R 不会重载前端。
+   于是"刷新"实际上等于重启整个进程。
+
+**临时办法（当前唯一可靠的一条）：重启 GUI。**
+
+关窗口不算重启——Windows 下点关闭只是把窗口隐藏到托盘（`close` 事件被
+`preventDefault` 后 `hide()`）。要真正重启：
+
+1. 右键托盘里的 DeepSeek Harness 图标 → 退出；或者任务管理器结束所有
+   `DeepSeek Harness.exe` 进程（会连带结束它的 Host 子进程）。
+2. 从开始菜单重新打开。
+3. 到侧栏**「未分组」**里找新会话，标题是任务的第一句；点开就是完整对话。
+
+```powershell
+# 任务管理器之外的等价做法：先确认 GUI 里没有正在跑的对话再执行
+Get-Process 'DeepSeek Harness' -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Process "$env:LOCALAPPDATA\Programs\DeepSeek Harness\DeepSeek Harness.exe"
+```
+
+强制结束会中断 GUI 里正在生成/跑工具的回合；能用托盘退出就别用 `Stop-Process`。
+
+**验证（区分"没写进去"和"没刷新"）：**
+
+1. GUI 保持开着，记下侧栏当前内容。
+2. 通过中继跑一个**新会话名**的任务，轮询到 `done`：
+   `POST /muse/v1/say {"text":"只回复 OK","conversation":"gui-check","async":true}`。
+3. 看磁盘上会话文件是否刚写入（这是"数据在"的证据）：
+   ```powershell
+   Get-ChildItem "$env:USERPROFILE\.dsh\sessions\--*--" -Recurse -Filter session.v4.jsonl.zstd |
+     Sort-Object LastWriteTime -Descending | Select-Object -First 3 FullName,LastWriteTime
+   ```
+   前 4 字节是 `28 B5 2F FD`（zstd），mtime 就是刚才。
+4. 此时 GUI 侧栏里没有这个会话 → 现象复现。
+5. 重启 GUI →「未分组」里出现该会话，点开有完整问答 → 临时办法有效。
+
+**如果重启后仍然看不到**，那不是刷新问题，按顺序查：relay 和 GUI 是否同一
+`$DSH_HOME`、是否同一 Windows 用户；任务实际 cwd（`/muse/v1/whoami` 的
+`workdir`）是否与你想找的项目目录一致；`workspace.json` 里该项目是否已被移除。
+
+**修好之后应该是什么样**（验收标准，当前未达成）：GUI 不重启也能在几秒内看到
+新会话和新增消息；侧栏不重复、不丢历史；重启后仍在同一位置。真正落地时把
+"修法"和验证结果补进这一节，别只删掉"未修复"三个字。
+
 ---
 
 ## 6 · 部署步骤
@@ -342,6 +402,8 @@ Get-Content "$env:USERPROFILE\.muse-relay\relay.err.log" -Tail 20
 | 上下文丢失 | `sessions.json` 里有没有该会话名 | 名字每次都变 / 被 `/reset` |
 | 重启后全断 | `Get-ScheduledTask MuseRelay` 的 State | 计划任务没注册或用户没登录 |
 | 任务排队很久 | 是不是并发提交了一堆 | 串行队列（坑 5） |
+| GUI 里看不到中继的新会话 / 对话不更新 | 磁盘上会话文件是否刚写入、GUI 是否开着 | 会话共享但侧栏只在启动时读；重启 GUI 刷新（坑 12） |
+| 重启 GUI 后仍看不到会话 | `$DSH_HOME`、Windows 用户、任务 `workdir` | relay 与 GUI 不在同一存储根（坑 12） |
 | GUI 操作卡住 | 机器是否锁屏 | 锁屏挡桌面输入（坑 3） |
 | `stderr` 里有 `Error: permission ... match no preset` | 看 `ok` 和 `code` | 已知噪音，`ok:true` 就不是问题（坑 11） |
 
