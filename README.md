@@ -220,9 +220,10 @@ curl.exe -s -H "Authorization: Bearer $tok" "$base/muse/v1/result/<job_id>"
 `~/.dsh/sessions`），所以**数据一直在**，GUI 不需要导入，也没有导入入口：
 它们落在侧栏的「未分组」里，点开就是完整历史。
 
-但 GUI 只在启动时读这份库，外部进程新写的会话不会自己冒出来；
-生产版的桌面 shell 又没有暴露"刷新页面"入口（菜单里的 reload 只在 development
-构建注册，Ctrl+R 没有绑定）。所以 GUI 开着时看不到新会话，**重启 GUI 才会刷新**。
+但 GUI 没有对这份库的实时订阅，外部进程新写的会话不会自己冒出来，
+只在启动或重载前端时才重新读；生产版的桌面 shell 又没有暴露"刷新页面"入口
+（菜单里的 reload 只在 development 构建注册，Ctrl+R 没有绑定，也没有程序化
+reload）。所以 GUI 开着时看不到新会话，**重启 GUI 才会刷新**。
 关闭窗口只是收进托盘，要从托盘退出后再打开。
 
 判据、原因、重启步骤和验证方法见 [`SKILL.md`](./SKILL.md) 坑 12。
