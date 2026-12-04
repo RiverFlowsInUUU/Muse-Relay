@@ -1,6 +1,6 @@
 ---
 name: muse-relay
-description: 把 Muse（云端 agent）与本机 DSH 执行体之间的中继通讯跑起来、修好、扩到别的机器上——relay.mjs 监听 127.0.0.1:8790、Tailscale Serve 8443 转发、MuseRelay 计划任务常驻、watchdog 20 秒自检、异步 API（POST /say 带 async 得 202 和 job_id，GET /result 轮询）、会话按名字只发增量、任务 15 分钟上限；以及中继会话在 DSH 桌面 GUI 里的可见性与刷新问题。只要用户提到 Muse 连不上本机、relay、中继、8790、8443、Tailscale Serve 给 agent 用、同步调用超时假死、job_id 轮询、想让云端 agent 直接操作这台电脑、GUI 里看不到 Muse 的会话或对话不更新，就应该用这个技能。
+description: 把 Muse（云端 agent）与本机 DSH 执行体之间的中继通讯跑起来、修好、扩到别的机器上——relay.mjs 监听 127.0.0.1:8790、Tailscale Serve 8443 转发、MuseRelay 计划任务常驻、watchdog 20 秒自检、异步 API（POST /say 带 async 得 202 和 job_id，GET /result 轮询）、会话按名字只发增量、任务默认不设上限（跑到结束，`MUSE_RELAY_TIMEOUT_MS` 显式设正数才封顶）；以及中继会话在 DSH 桌面 GUI 里的可见性与刷新问题。只要用户提到 Muse 连不上本机、relay、中继、8790、8443、Tailscale Serve 给 agent 用、同步调用超时假死、job_id 轮询、想让云端 agent 直接操作这台电脑、GUI 里看不到 Muse 的会话或对话不更新，就应该用这个技能。
 ---
 
 # Muse ↔ DSH 中继
@@ -17,8 +17,8 @@ description: 把 Muse（云端 agent）与本机 DSH 执行体之间的中继通
 1. **令牌只住在 `%USERPROFILE%\.muse-relay\token` 这一个文件里。**
    不进代码、不进日志、不进 git、不进聊天记录、不进 issue。
    需要给人配连接器时，走安全卡片/密码管理器，不要贴在对话里。
-2. **一律异步。** 单任务 6–90 秒，长的几分钟。同步等 = 客户端超时 = 误判"连不上"，
-   而任务其实已经跑完了。同步模式只留给几秒内能完的事。
+2. **一律异步。** 普通任务 6–90 秒，长活（几十分钟、下载大文件）也能整段跑；同步等 =
+   客户端超时 = 误判"连不上"，而任务其实已经跑完了。同步模式只留给几秒内能完的事。
 3. **拿到 job_id 就只轮询那一个。** 没立刻出结果不代表失败，重发只会排队再跑一遍。
 
 ---
@@ -57,6 +57,7 @@ DSH headless agent（完整权限：文件、PowerShell、网络、装软件，�
 ```
 %USERPROFILE%\.muse-relay\
   relay.mjs        中继服务本体（单文件、只用 node 内置模块）
+                   仓库版自动探测 HOME/DSH 路径；本机若已有定制版，勿直接覆盖，先比对差异
   watchdog.ps1     探活 + 拉起
   token            64 位十六进制，ACL 只给当前用户，运行时读，绝不入库
   sessions.json    { "会话名": "session-xxxx" } 运行时状态
@@ -117,11 +118,13 @@ icacls "$env:USERPROFILE\.muse-relay\token" /inheritance:r /grant:r "$env:USERNA
 | 404 | job 不存在（过期或被取走） | `error:"unknown_job"` |
 
 **取走即删**：`done`/`failed` 的结果取出后从 job 表移除，再取同 id 就是 404。要留就自己存。
-job 表还有 1 小时 TTL，超时未取的会被清掉。
+job 表还有 24 小时 TTL（自 job 结束时刻起算，只清已结束的 job）；清理是惰性的——
+在下次提交 `async` 任务时顺带执行，不是定时器。
 
 ### GET /muse/v1/whoami
 
-不需要参数，返回 `agent`、`workdir`、`timeout_ms`、`capabilities`、`approval`。
+不需要参数，返回 `agent`、`workdir`、`timeout_ms`（不设上限时为 `null`）、
+`timeout_mode`（`capped` / `unlimited`）、`capabilities`、`approval`。
 新连接器配好后先打这一枪，确认端到端通了再发真任务。
 
 ### POST /muse/v1/reset
@@ -172,14 +175,16 @@ job 表还有 1 小时 TTL，超时未取的会被清掉。
 **判据**：`access.log` 有记录 + Muse 报网络错 = 假死，不是真断。
 **修法**：一律 `async:true` + 轮询 `retry_after_ms`。
 
-### 2. 任务 15 分钟上限，超了直接毙掉
+### 2. 任务上限默认关闭，任务跑到自己结束
 
-`MUSE_RELAY_TIMEOUT_MS` 默认 `900000`。超时后 relay 对子进程 `SIGKILL`，
-返回 `killed:true`、`ok:false`、`diagnostics:"任务超过 relay 超时上限，已终止"`。
+`MUSE_RELAY_TIMEOUT_MS` 默认 `0` = 不挂计时器，relay 不会掐任务。只有显式设正数（毫秒）
+才恢复硬上限，超时后对子进程 `SIGKILL`，返回 `killed:true`、`ok:false`、
+`diagnostics:"任务超过 relay 超时上限，已终止"`。异步结果保留 24 小时，仍在跑的 job
+不会被清扫。代价是：任务若挂死在子进程里，队列会被永久堵住且不会自动回收，只能重启
+relay（watchdog 只做 TCP 探活，发现不了）。
 
-**不要把长活塞成一个任务**：编译整个大型项目、跑几十分钟的测试、
-下载大文件——拆成几个小任务，或者让任务只负责"启动 + 拿 pid"，
-再用后续任务去查进度。拆得越细，单次失败越便宜。
+**长活可以整段跑**：编译大型项目、跑几十分钟的测试、下载大文件都行；
+只是别忘了客户端仍应按 `retry_after_ms` 轮询，别在客户端一侧自己设 60 秒超时。
 
 ### 3. 锁屏会挡住桌面输入
 
@@ -331,6 +336,7 @@ Start-Process "$env:LOCALAPPDATA\Programs\DeepSeek Harness\DeepSeek Harness.exe"
 
 1. 前置：Node.js（`node` 在 PATH）、Tailscale 已登录且 tailnet 里有这台机器。
 2. 建目录，放 `relay.mjs`、`watchdog.ps1`，生成 `token` 并锁 ACL（见 §2）。
+   若目标机已在跑定制版 `relay.mjs`，先比对差异再覆盖（两边共通的只有超时/TTL 逻辑）。
 3. 按本机实际路径设两个环境变量（或改脚本里的默认值）：
    - `MUSE_RELAY_DSH_BIN` → DSH 的 `bin.js` 绝对路径
    - `MUSE_RELAY_CWD` → 任务默认工作目录
@@ -397,7 +403,7 @@ Get-Content "$env:USERPROFILE\.muse-relay\relay.err.log" -Tail 20
 | 8443 通但 502 | `Get-NetTCPConnection -LocalPort 8790 -State Listen` | relay 没起，watchdog 没跑 |
 | `/health` 200，`/muse/v1/*` 401 | `access.log` 里的 `tokenLen`、`digestHead` | 令牌带引号/带 `Bearer ` 前缀/换过令牌 |
 | Muse 报超时但任务成功 | `access.log` 有没有那条 POST | 用了同步模式（坑 1） |
-| 任务总在 15 分钟整断 | `whoami` 的 `timeout_ms` | 长活没拆分（坑 2） |
+| 任务跑到某个固定时长就被杀 | `whoami` 的 `timeout_ms` / `timeout_mode` | 旧版硬编码 15 分钟；现默认 `unlimited`（`timeout_ms:null`），只有显式设 `MUSE_RELAY_TIMEOUT_MS` 正数才会断 |
 | 中文任务变成 `?` | relay 是不是把文本放进了命令行参数 | 必须走 stdin（坑 6） |
 | 上下文丢失 | `sessions.json` 里有没有该会话名 | 名字每次都变 / 被 `/reset` |
 | 重启后全断 | `Get-ScheduledTask MuseRelay` 的 State | 计划任务没注册或用户没登录 |

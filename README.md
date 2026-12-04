@@ -60,6 +60,8 @@ job_id 轮询 / 同步调用超时」这类问题，会按 `SKILL.md` 的流程�
 
 ### 1. 建运行时目录
 
+若目标机已有定制版 `relay.mjs`（硬编码本机路径），下一步会覆盖它；先 `git diff --no-index` 比对再拷。
+
 ```powershell
 $home2 = Join-Path $env:USERPROFILE '.muse-relay'
 New-Item -ItemType Directory -Path $home2 -Force | Out-Null
@@ -184,13 +186,14 @@ curl.exe -s -H "Authorization: Bearer $tok" "$base/muse/v1/result/<job_id>"
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 免鉴权探针 |
-| GET | `/muse/v1/whoami` | 能力、工作目录、超时上限 |
+| GET | `/muse/v1/whoami` | 能力、工作目录、超时上限（`timeout_ms:null` / `timeout_mode:"unlimited"` 表示不限） |
 | POST | `/muse/v1/say` | 提交任务；`async:true` 立刻回 202 + `job_id` |
 | GET | `/muse/v1/result/<job_id>` | 202 还在跑 / 200 done 或 failed / 404 已取走 |
 | POST | `/muse/v1/reset` | 清掉某个 `conversation` 的上下文 |
 
 `conversation` 同名的两次调用属于同一段连续对话，上下文留在执行端，
-**只发增量**。结果取走即删，job 表另有 1 小时 TTL。
+**只发增量**。结果取走即删，job 表另有 24 小时 TTL（自 job 结束时刻起算，只清已结束的 job；
+清理是惰性的，在下次提交 `async` 任务时顺带执行）。
 
 ## 配置
 
@@ -200,14 +203,15 @@ curl.exe -s -H "Authorization: Bearer $tok" "$base/muse/v1/result/<job_id>"
 | `MUSE_RELAY_PORT` | `8790` | 监听端口（只绑 127.0.0.1） |
 | `MUSE_RELAY_DSH_BIN` | 自动探测 | DSH `bin.js` 路径 |
 | `MUSE_RELAY_CWD` | 当前目录 | 任务默认工作目录 |
-| `MUSE_RELAY_TIMEOUT_MS` | `900000` | 单任务上限，15 分钟 |
+| `MUSE_RELAY_TIMEOUT_MS` | `0`（不设上限） | 单任务上限；0 表示不挂超时，任务跑到自己结束（whoami 里对应 `timeout_ms:null`） |
 | `MUSE_RELAY_NODE` | 自动探测 | watchdog 用的 `node.exe` |
 
 ## 四个必读的坑
 
 1. **同步调用会超时假死**：客户端等不住 → 误判"连不上" → 重发 → 排队再跑一遍。
    一律异步。
-2. **15 分钟硬上限**：超时直接 `SIGKILL`。长活拆成多个小任务。
+2. **默认不设任务上限**：`MUSE_RELAY_TIMEOUT_MS=0`（默认）时 relay 不挂计时器；
+   显式设正数才恢复 `SIGKILL` 硬上限。异步结果保留 24 小时（自 job 结束起算）。
 3. **锁屏挡桌面输入**：命令行能跑，但 SendKeys / 点击 / 截图在锁屏会话里无效。
    注销则全断。
 4. **任务是串行的**：并发提交只是把等待时间叠高，不会更快。

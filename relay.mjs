@@ -10,7 +10,7 @@
 //   MUSE_RELAY_PORT        监听端口，默认 8790（只绑 127.0.0.1）
 //   MUSE_RELAY_DSH_BIN     DSH bin.js 绝对路径，默认自动探测
 //   MUSE_RELAY_CWD         任务工作目录，默认当前目录
-//   MUSE_RELAY_TIMEOUT_MS  单任务上限，默认 15 分钟
+//   MUSE_RELAY_TIMEOUT_MS  单任务上限，默认 0 = 不设上限（任务跑到自己结束）
 //   ENV_TOKEN_KEY          不建议：用环境变量直接给令牌（优先于 <HOME>/token 文件；还是文件好）
 
 import { createServer } from 'node:http';
@@ -23,7 +23,10 @@ import { homedir } from 'node:os';
 const HOME = process.env.MUSE_RELAY_HOME || join(homedir(), '.muse-relay');
 const PORT = Number(process.env.MUSE_RELAY_PORT || 8790);
 const WORK_DIR = process.env.MUSE_RELAY_CWD || process.cwd();
-const TASK_TIMEOUT_MS = Number(process.env.MUSE_RELAY_TIMEOUT_MS || 15 * 60 * 1000);
+// 单任务上限：默认 0 = 不设上限，任务跑到自己结束为止。
+// 只有显式设 MUSE_RELAY_TIMEOUT_MS=<毫秒> 才会重新挂硬超时。
+const TASK_TIMEOUT_MS = Number(process.env.MUSE_RELAY_TIMEOUT_MS || 0);
+const TASK_TIMEOUT_ENABLED = Number.isFinite(TASK_TIMEOUT_MS) && TASK_TIMEOUT_MS > 0;
 const MAX_BODY = 256 * 1024;
 const SESSIONS_FILE = join(HOME, 'sessions.json');
 // 用拼接构造环境变量名，避免任何地方出现完整的「前缀+令牌」字面串
@@ -185,7 +188,10 @@ function runTask(text, sessionId) {
     let stderr = '';
     let killed = false;
     const cap = 4 * 1024 * 1024;
-    const timer = setTimeout(() => { killed = true; try { child.kill('SIGKILL'); } catch {} }, TASK_TIMEOUT_MS);
+    // 仅当显式配置了正数上限时才挂计时器；默认不挂，任务不会被 relay 掐死
+    const timer = TASK_TIMEOUT_ENABLED
+      ? setTimeout(() => { killed = true; try { child.kill('SIGKILL'); } catch {} }, TASK_TIMEOUT_MS)
+      : null;
 
     child.stdout.on('data', (d) => { if (stdout.length < cap) stdout += d.toString('utf8'); });
     child.stderr.on('data', (d) => { if (stderr.length < cap) stderr += d.toString('utf8'); });
@@ -231,12 +237,14 @@ function runTask(text, sessionId) {
 // ---------- 异步任务表 ----------
 
 const jobs = new Map();
-const JOB_TTL_MS = 60 * 60 * 1000;
+// 结果保留期 24 小时（自 job 结束时刻起算），且只清理已结束的 job，避免长任务的记录被提前扫掉；
+// 清扫是惰性的——只在提交新的 async 任务时顺带执行，不是定时器。
+const JOB_TTL_MS = 24 * 60 * 60 * 1000;
 
 function sweepJobs() {
   const now = Date.now();
   for (const [id, job] of jobs) {
-    if (now - job.createdAt > JOB_TTL_MS) jobs.delete(id);
+    if (job.status !== 'running' && now - job.createdAt > JOB_TTL_MS) jobs.delete(id);
   }
 }
 
@@ -278,7 +286,8 @@ const server = createServer(async (req, res) => {
       ok: true,
       agent: 'dsh-headless',
       workdir: WORK_DIR,
-      timeout_ms: TASK_TIMEOUT_MS,
+      timeout_ms: TASK_TIMEOUT_ENABLED ? TASK_TIMEOUT_MS : null,
+      timeout_mode: TASK_TIMEOUT_ENABLED ? 'capped' : 'unlimited',
       capabilities: ['files', 'shell', 'network', 'install'],
       approval: 'never',
       context: 'session_continuation',
@@ -358,7 +367,7 @@ server.listen(PORT, '127.0.0.1', () => {
     home: HOME,
     dsh_bin: DSH_BIN,
     workdir: WORK_DIR,
-    timeout_ms: TASK_TIMEOUT_MS,
+    timeout_ms: TASK_TIMEOUT_ENABLED ? TASK_TIMEOUT_MS : 0,
     sessions: Object.keys(sessions).length,
   }));
 });
