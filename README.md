@@ -18,7 +18,7 @@ Muse（云端连接器）
 tailscaled（Tailscale Serve：TLS 终止，仅 tailnet 内可达）
   │ proxy → http://127.0.0.1:8790
   ▼
-relay.mjs（只绑回环，Bearer 鉴权，串行任务队列，异步 job 表）
+relay.mjs（只绑回环，Bearer 鉴权，车道并发（默认 2），异步 job 表）
   │ spawn node <dsh>/bin.js --profile headless --json --approval-policy never
   ▼
 DSH headless agent（文件 / PowerShell / 网络 / 装软件，无人审批）
@@ -204,6 +204,7 @@ curl.exe -s -H "Authorization: Bearer $tok" "$base/muse/v1/result/<job_id>"
 | `MUSE_RELAY_DSH_BIN` | 自动探测 | DSH `bin.js` 路径 |
 | `MUSE_RELAY_CWD` | 当前目录 | 任务默认工作目录 |
 | `MUSE_RELAY_TIMEOUT_MS` | `0`（不设上限） | 单任务上限；0 表示不挂超时，任务跑到自己结束（whoami 里对应 `timeout_ms:null`） |
+| `MUSE_RELAY_MAX_CONCURRENCY` | `2` | 全局并发上限；同会话始终串行，跨会话最多同时跑这么多个 |
 | `MUSE_RELAY_NODE` | 自动探测 | watchdog 用的 `node.exe` |
 
 ## 四个必读的坑
@@ -215,7 +216,7 @@ curl.exe -s -H "Authorization: Bearer $tok" "$base/muse/v1/result/<job_id>"
    `child_pids`）。异步结果保留 24 小时（自 job 结束起算）。
 3. **锁屏挡桌面输入**：命令行能跑，但 SendKeys / 点击 / 截图在锁屏会话里无效。
    注销则全断。
-4. **任务是串行的**：并发提交只是把等待时间叠高，不会更快。
+4. **同会话单飞、跨会话最多 2 个**：同会话并发会拿到 409 `conversation_busy`（`retryable:true`，可重试）；超出并发上限的排队，看 `queued_ms`。
 
 完整版（含每个坑的判据和修法）见 [`SKILL.md`](./SKILL.md)。
 

@@ -15,7 +15,7 @@
 
 import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, appendFileSync } from 'node:fs';
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -97,7 +97,12 @@ function loadSessions() {
   } catch { return {}; }
 }
 function saveSessions(map) {
-  try { writeFileSync(SESSIONS_FILE, JSON.stringify(map, null, 2), 'utf8'); } catch {}
+  try {
+    // 原子写：tmp + rename，避免中途崩溃留下半截 JSON 把会话表清空
+    const tmp = SESSIONS_FILE + '.' + process.pid + '.tmp';
+    writeFileSync(tmp, JSON.stringify(map, null, 2), 'utf8');
+    renameSync(tmp, SESSIONS_FILE);
+  } catch {}
 }
 let sessions = loadSessions();
 
@@ -161,9 +166,35 @@ function readBody(req) {
   });
 }
 
-// ---------- 任务执行（串行队列） ----------
+// ---------- 任务执行（车道 + 全局并发上限） ----------
 
-let queue = Promise.resolve();
+// 全局并发上限：车道之间可并行，但总并发受 MUSE_RELAY_MAX_CONCURRENCY 约束（默认 2）。
+const MAX_CONCURRENCY = Math.max(1, Number(process.env.MUSE_RELAY_MAX_CONCURRENCY || 2) || 2);
+const lanes = new Map();      // laneKey -> { running: boolean }
+const convEpoch = new Map();  // conversation -> 代际号（/reset 递增，防旧任务回写复活）
+let runningCount = 0;
+const waitForSlot = [];
+
+function acquireSlot() {
+  if (runningCount < MAX_CONCURRENCY) { runningCount++; return Promise.resolve(); }
+  return new Promise((resolve) => waitForSlot.push(resolve));
+}
+function releaseSlot() {
+  runningCount--;
+  const next = waitForSlot.shift();
+  if (next) { runningCount++; next(); }
+}
+
+// 车道键优先用 session-id：不同 conversation 名若指向同一 session，仍会被串行化。
+function laneKeyFor(conv) {
+  if (!conv) return 'global';
+  const sid = sessions[conv];
+  return sid ? 'session:' + sid : 'conv:' + conv;
+}
+function laneBusy(conv) {
+  const lane = lanes.get(laneKeyFor(conv));
+  return Boolean(lane && lane.running);
+}
 
 // 递归收集某个 PID 的全部子孙 PID（只读，PowerShell 查询 Win32_Process）。
 // 仅超时路径调用，spawnSync 阻塞几百毫秒可接受。
@@ -198,11 +229,21 @@ function killTree(rootPid) {
   }
 }
 
-function runTask(text, sessionId) {
+function runTask(text, conv) {
+  const laneKey = laneKeyFor(conv);
+  const lane = lanes.get(laneKey) || { running: false };
+  lanes.set(laneKey, lane);
+  if (lane.running) {
+    return Promise.resolve({ ok: false, busy: true, error: 'conversation_busy', error_code: 'conversation_busy', retryable: true, retry_after_ms: 2000, ms: 0, queued_ms: 0 });
+  }
+  lane.running = true;
+  const epochAtStart = conv ? (convEpoch.get(conv) || 0) : 0;
   const queuedAt = Date.now();
   const job = () => new Promise((resolve) => {
     const started = Date.now();
     const queued_ms = Math.max(0, started - queuedAt);
+    // session 在任务真正开始时才读：排队/等槽期间同会话上一个任务可能刚回写
+    const sessionId = conv ? sessions[conv] : null;
     // 任务文本必须走 stdin：Windows 下命令行参数按系统代码页编码，非 ASCII 会变成 '?'
     const args = [DSH_BIN, '--profile', 'headless', '--json', '--approval-policy', 'never'];
     if (sessionId) args.push('--session-id', sessionId);
@@ -262,6 +303,8 @@ function runTask(text, sessionId) {
           if (typeof ev.text === 'string') finalText = ev.text;
         }
       }
+      // DSH 的会话租约冲突：翻译成可重试的 409 语义，而不是普通失败
+      const busyByDsh = /SessionAlreadyOwnedError|already owned|is live in this process/i.test(stderr);
       resolve({
         ok: !killed && code === 0,
         code, killed,
@@ -275,12 +318,31 @@ function runTask(text, sessionId) {
         child_pid: child.pid,
         tree_killed: treeKilled,
         child_pids: childPids,
+        resumed: Boolean(sessionId),
+        error_code: killed ? 'timeout' : (busyByDsh ? 'conversation_busy' : (code === 0 ? undefined : 'task_failed')),
+        retryable: busyByDsh || undefined,
       });
     });
   });
-  const next = queue.then(job, job);
-  queue = next.catch(() => {});
-  return next;
+  return acquireSlot()
+    .then(() => job())
+    .then(
+      (r) => {
+        // 代际号未变才回写 session：/reset 之后旧任务不能把会话“复活”
+        if (r.session_id && conv && (convEpoch.get(conv) || 0) === epochAtStart) {
+          sessions[conv] = r.session_id;
+          saveSessions(sessions);
+        }
+        lane.running = false;
+        releaseSlot();
+        return r;
+      },
+      (e) => {
+        lane.running = false;
+        releaseSlot();
+        throw e;
+      },
+    );
 }
 
 // ---------- 异步任务表 ----------
@@ -298,18 +360,20 @@ function sweepJobs() {
 }
 
 function startJob(text, conv) {
+  // 同车道（同 conversation 或同 session）已在跑：直接告诉调用方重试，不生成 job
+  if (laneBusy(conv)) return { busy: true };
   const id = 'job_' + createHash('sha256').update(String(Date.now()) + ':' + Math.random()).digest('hex').slice(0, 16);
   jobs.set(id, { status: 'running', createdAt: Date.now(), conversation: conv || null });
-  runTask(text, conv ? sessions[conv] : null)
+  runTask(text, conv)
     .then((r) => {
-      if (r.session_id && conv) { sessions[conv] = r.session_id; saveSessions(sessions); }
+      // session 回写已由 runTask 内部按代际号处理，这里只落 job 结果
       jobs.set(id, { status: r.ok ? 'done' : 'failed', createdAt: Date.now(), conversation: conv || null, result: r });
       logAccess({ method: 'POST', path: '/muse/v1/say', result: r.ok ? 'ok' : 'failed', mode: 'async', job: id, ms: r.ms, tokens: r.usage && r.usage.totalTokens });
     })
     .catch((e) => {
       jobs.set(id, { status: 'failed', createdAt: Date.now(), conversation: conv || null, result: { ok: false, error: String(e) } });
     });
-  return id;
+  return { id };
 }
 
 // ---------- 路由 ----------
@@ -337,6 +401,7 @@ const server = createServer(async (req, res) => {
       workdir: WORK_DIR,
       timeout_ms: TASK_TIMEOUT_ENABLED ? TASK_TIMEOUT_MS : null,
       timeout_mode: TASK_TIMEOUT_ENABLED ? 'capped' : 'unlimited',
+      max_concurrency: MAX_CONCURRENCY,
       capabilities: ['files', 'shell', 'network', 'install'],
       approval: 'never',
       context: 'session_continuation',
@@ -353,26 +418,27 @@ const server = createServer(async (req, res) => {
     if (text.length > 100000) return json(res, 413, { error: 'text_too_long' });
 
     const conv = typeof p.conversation === 'string' ? p.conversation.trim().slice(0, 128) : '';
-    const existing = conv ? sessions[conv] : null;
 
     if (p.async === true) {
       sweepJobs();
-      const id = startJob(text, conv);
+      const started = startJob(text, conv);
+      if (started.busy) {
+        return json(res, 409, { error: 'conversation_busy', error_code: 'conversation_busy', retryable: true, retry_after_ms: 2000, conversation: conv || null });
+      }
       return json(res, 202, {
         status: 'running',
-        job_id: id,
+        job_id: started.id,
         retry_after_ms: 2000,
         conversation: conv || null,
-        next: `GET /muse/v1/result/${id}`,
+        next: `GET /muse/v1/result/${started.id}`,
       });
     }
 
-    const result = await runTask(text, existing);
-    if (result.session_id && conv) {
-      sessions[conv] = result.session_id;
-      saveSessions(sessions);
+    const result = await runTask(text, conv);
+    if (result.busy) {
+      return json(res, 409, { error: 'conversation_busy', error_code: 'conversation_busy', retryable: true, retry_after_ms: 2000, conversation: conv || null });
     }
-    const continuation = Boolean(existing) ? 'resumed' : 'started';
+    const continuation = result.resumed ? 'resumed' : 'started';
     logAccess({
       method: 'POST', path, result: result.ok ? 'ok' : 'failed', mode: 'sync',
       ms: result.ms, tokens: result.usage && result.usage.totalTokens, conversation: conv || null,
@@ -401,8 +467,10 @@ const server = createServer(async (req, res) => {
     const conv = typeof p.conversation === 'string' ? p.conversation.trim() : '';
     if (!conv) return json(res, 400, { error: 'conversation_required' });
     delete sessions[conv];
+    // 代际号递增：/reset 之前已在跑的任务完成后不能再把会话写回来
+    convEpoch.set(conv, (convEpoch.get(conv) || 0) + 1);
     saveSessions(sessions);
-    return json(res, 200, { ok: true, cleared: conv });
+    return json(res, 200, { ok: true, cleared: conv, epoch: convEpoch.get(conv) });
   }
 
   return json(res, 404, { error: 'not_found' });
@@ -417,6 +485,7 @@ server.listen(PORT, '127.0.0.1', () => {
     dsh_bin: DSH_BIN,
     workdir: WORK_DIR,
     timeout_ms: TASK_TIMEOUT_ENABLED ? TASK_TIMEOUT_MS : 0,
+    max_concurrency: MAX_CONCURRENCY,
     sessions: Object.keys(sessions).length,
   }));
 });

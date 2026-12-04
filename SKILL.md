@@ -124,7 +124,7 @@ job 表还有 24 小时 TTL（自 job 结束时刻起算，只清已结束的 jo
 ### GET /muse/v1/whoami
 
 不需要参数，返回 `agent`、`workdir`、`timeout_ms`（不设上限时为 `null`）、
-`timeout_mode`（`capped` / `unlimited`）、`capabilities`、`approval`。
+`timeout_mode`（`capped` / `unlimited`）、`max_concurrency`、`capabilities`、`approval`。
 新连接器配好后先打这一枪，确认端到端通了再发真任务。
 
 ### POST /muse/v1/reset
@@ -207,16 +207,17 @@ relay 每次都 `spawn` 一个新的 `dsh` 进程。跨任务能留下来的只�
 磁盘上的文件、`sessions.json` 里的 session-id、以及会话上下文本身。
 **别在任务里假设"上次那个变量还在"**，要交代清楚的落盘位置。
 
-### 5. 任务是串行的，不是并发的
+### 5. 任务是分道的，不是全局串行
 
-`relay.mjs` 里有一个 `queue` Promise 链：同一时刻只有一个 DSH 子进程在跑，
-其余排队。所以：
+`relay.mjs` 用「车道 + 全局并发上限」：
 
-- A 跑 90 秒时提交 B，B 的 `elapsed_ms` 会从提交时开始算，看着像"卡住了"。
-- 别为了"快点"并发提交一堆——它们照样排队，只是把等待时间叠高。
-- **同名会话异步并发会分叉**：`session-id` 在提交那一刻读取，前一个任务
-  还没跑完就不会写回映射，于是第二个任务另起一段新会话。要连续就等前一个
-  `done` 再发；这条在"连续追问"的场景里最容易踩。
+- 车道键优先用 session-id；同一 conversation（或指向同一 session 的不同名字）同一时刻只跑一个任务。
+- 同会话并发提交第二个会直接拿到 **409 `conversation_busy` + `retryable:true`**，按 `retry_after_ms` 重试即可，不会分叉出新会话。
+- 不同会话可并行，总并发受 `MUSE_RELAY_MAX_CONCURRENCY`（默认 2）限制；超出时排队，`queued_ms` 记等待时长。
+- 结果里 `resumed:true` 表示这次是接着已有会话跑的；`error_code` 区分 `timeout` / `conversation_busy` / `task_failed`。
+- 提交时不要再自己读 session：relay 在任务真正开始时才读 `sessions.json`，避免排队期间拿到旧 session。
+
+**连续追问**：等前一个 `done` 再发即可；如果抢发，第二个会被 409，重试即可，不会再另起一段新会话。
 
 ### 6. 非 ASCII 任务文本必须走 stdin
 
@@ -409,7 +410,7 @@ Get-Content "$env:USERPROFILE\.muse-relay\relay.err.log" -Tail 20
 | 中文任务变成 `?` | relay 是不是把文本放进了命令行参数 | 必须走 stdin（坑 6） |
 | 上下文丢失 | `sessions.json` 里有没有该会话名 | 名字每次都变 / 被 `/reset` |
 | 重启后全断 | `Get-ScheduledTask MuseRelay` 的 State | 计划任务没注册或用户没登录 |
-| 任务排队很久 | 是不是并发提交了一堆 | 串行队列（坑 5） |
+| 任务排队很久 | `queued_ms` 是否很大、并发是否超过上限 | 车道并发（坑 5），默认上限 2 |
 | GUI 里看不到中继的新会话 / 对话不更新 | 磁盘上会话文件是否刚写入、GUI 是否开着 | 会话共享但侧栏只在启动时读；重启 GUI 刷新（坑 12） |
 | 重启 GUI 后仍看不到会话 | `$DSH_HOME`、Windows 用户、任务 `workdir` | relay 与 GUI 不在同一存储根（坑 12） |
 | GUI 操作卡住 | 机器是否锁屏 | 锁屏挡桌面输入（坑 3） |
