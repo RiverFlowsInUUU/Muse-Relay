@@ -1,0 +1,4 @@
+# 统一 LF，避免跨平台脚本因行尾差异报错。
+# 注意：watchdog.ps1 与 scripts/secret-scan.ps1 带 UTF-8 BOM，
+# 改动后必须保持 BOM（Windows PowerShell 5.1 读无 BOM 的 UTF-8 会乱码）。
+* text=auto eol=lf

@@ -1,0 +1,22 @@
+# 令牌与运行时状态：绝对不能进仓库
+token
+*.token
+token.txt
+sessions.json
+
+# 运行时日志
+*.log
+access.log
+relay.log
+relay.err.log
+watchdog.log
+
+# 临时探针
+probe.txt
+_probe*.mjs
+
+# 依赖与系统垃圾
+node_modules/
+.DS_Store
+Thumbs.db
+*.swp
