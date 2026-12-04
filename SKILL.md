@@ -117,9 +117,11 @@ icacls "$env:USERPROFILE\.muse-relay\token" /inheritance:r /grant:r "$env:USERNA
 | 200 | 失败 | `status:"failed"`、`ok:false`、`reply`（可能为空）、`diagnostics`、`stderr` |
 | 404 | job 不存在（过期或被取走） | `error:"unknown_job"` |
 
-**取走即删**：`done`/`failed` 的结果取出后从 job 表移除，再取同 id 就是 404。要留就自己存。
-job 表还有 24 小时 TTL（自 job 结束时刻起算，只清已结束的 job）；清理是惰性的——
-在下次提交 `async` 任务时顺带执行，不是定时器。
+**consume 语义**：默认 `GET /result/<id>` 取走即删（再取同 id 就是 404）；显式 `?consume=0` 保留，可反复读。
+账本落盘 `~/.muse-relay/jobs/<YYYYMMDD>/<id>.json`（含 pid / conversation / session / phase / attempt），
+按天轮转保留 7 天；内存另有 24 小时 TTL，由 60 秒定时器清扫。
+relay 重启时做账本对账：`running` 一律改写成 `interrupted`（`reason:"relay_restart"`，pid 仍活的标
+`orphaned:true`）；若存在退出哨兵（`jobs-logs/<id>.exit`），就从 stdout 文件恢复真实结果。
 
 ### GET /muse/v1/whoami
 
@@ -218,6 +220,14 @@ relay 每次都 `spawn` 一个新的 `dsh` 进程。跨任务能留下来的只�
 - 提交时不要再自己读 session：relay 在任务真正开始时才读 `sessions.json`，避免排队期间拿到旧 session。
 
 **连续追问**：等前一个 `done` 再发即可；如果抢发，第二个会被 409，重试即可，不会再另起一段新会话。
+
+### 5b. 任务账本与幂等提交
+
+- `POST /say` 带 `idem_key`：同 conversation + 同 key 重发不会新建任务——
+  `running` 返回 202 + 同一 job_id，`done` 返回旧结果，`failed` 返回旧失败 + `retryable:true`。
+- 想重跑失败任务：同一请求加 `retry:true`，复用同一 job_id、`attempt` 加 1。
+- 防重复副作用靠步骤幂等 + precheck，`idem_key` 只保证「不重复提交」。
+- 账本是排障入口：每个 job 一个 JSON，含 `pid` / `stdout_file` / `sentinel` / `phase` / `attempt`。
 
 ### 6. 非 ASCII 任务文本必须走 stdin
 

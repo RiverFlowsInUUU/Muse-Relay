@@ -188,12 +188,14 @@ curl.exe -s -H "Authorization: Bearer $tok" "$base/muse/v1/result/<job_id>"
 | GET | `/health` | 免鉴权探针 |
 | GET | `/muse/v1/whoami` | 能力、工作目录、超时上限（`timeout_ms:null` / `timeout_mode:"unlimited"` 表示不限） |
 | POST | `/muse/v1/say` | 提交任务；`async:true` 立刻回 202 + `job_id` |
-| GET | `/muse/v1/result/<job_id>` | 202 还在跑 / 200 done 或 failed / 404 已取走 |
+| GET | `/muse/v1/result/<job_id>` | 202 还在跑 / 200 done、failed 或 interrupted / 404 已取走；`?consume=0` 取后保留 |
 | POST | `/muse/v1/reset` | 清掉某个 `conversation` 的上下文 |
 
 `conversation` 同名的两次调用属于同一段连续对话，上下文留在执行端，
-**只发增量**。结果取走即删，job 表另有 24 小时 TTL（自 job 结束时刻起算，只清已结束的 job；
-清理是惰性的，在下次提交 `async` 任务时顺带执行）。
+**只发增量**。默认取走即删（`?consume=0` 才保留）。每个 job 落盘 `~/.muse-relay/jobs/<YYYYMMDD>/<id>.json`
+（含 pid / phase / attempt），按天轮转保留 7 天；relay 重启时把 `running` 改写成 `interrupted`
+（`reason:"relay_restart"`），有退出哨兵就从 stdout 文件恢复结果。带 `idem_key` 重发不会新建任务：
+`running` 回同一 job_id、`done` 回旧结果、`failed` 回旧失败 + `retryable`，加 `retry:true` 才重跑（`attempt+1`）。
 
 ## 配置
 

@@ -15,7 +15,7 @@
 
 import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, appendFileSync, readdirSync, statSync, unlinkSync, rmSync } from 'node:fs';
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -229,7 +229,7 @@ function killTree(rootPid) {
   }
 }
 
-function runTask(text, conv) {
+function runTask(text, conv, jobRecord) {
   const laneKey = laneKeyFor(conv);
   const lane = lanes.get(laneKey) || { running: false };
   lanes.set(laneKey, lane);
@@ -260,6 +260,14 @@ function runTask(text, conv) {
       child.stdin.end();
     } catch {}
 
+    // 账本：记录 pid / stdout 文件 / 退出哨兵，供重启后对账
+    if (jobRecord) {
+      jobRecord.pid = child.pid;
+      jobRecord.stdout_file = join(JOB_LOGS_DIR, jobRecord.id + '.log');
+      jobRecord.sentinel = join(JOB_LOGS_DIR, jobRecord.id + '.exit');
+      saveJob(jobRecord);
+    }
+
     let stdout = '';
     let stderr = '';
     let killed = false;
@@ -279,12 +287,20 @@ function runTask(text, conv) {
         }, TASK_TIMEOUT_MS)
       : null;
 
-    child.stdout.on('data', (d) => { if (stdout.length < cap) stdout += d.toString('utf8'); });
+    child.stdout.on('data', (d) => {
+      const s = d.toString('utf8');
+      if (stdout.length < cap) stdout += s;
+      if (jobRecord && jobRecord.stdout_file) { try { appendFileSync(jobRecord.stdout_file, s, 'utf8'); } catch {} }
+    });
     child.stderr.on('data', (d) => { if (stderr.length < cap) stderr += d.toString('utf8'); });
     child.on('error', (err) => { clearTimeout(timer); resolve({ ok: false, error: String(err?.message || err), ms: Date.now() - started, queued_ms, tree_killed: treeKilled, child_pids: childPids }); });
 
     child.on('close', (code) => {
       clearTimeout(timer);
+      // 退出哨兵：即使 relay 没来得及更新账本，重启后也能从 stdout 文件恢复结果
+      if (jobRecord && jobRecord.sentinel) {
+        try { writeFileSync(jobRecord.sentinel, JSON.stringify({ code, killed, ms: Date.now() - started }), 'utf8'); } catch {}
+      }
       // 解析 NDJSON 事件：取 sessionId、最终文本、用量
       let newSessionId = null;
       let finalText = '';
@@ -345,33 +361,171 @@ function runTask(text, conv) {
     );
 }
 
-// ---------- 异步任务表 ----------
+// ---------- 磁盘账本 ----------
+
+const JOBS_DIR = join(HOME, 'jobs');
+const JOB_LOGS_DIR = join(HOME, 'jobs-logs');
+const JOB_RETENTION_DAYS = 7;
+if (!existsSync(JOBS_DIR)) mkdirSync(JOBS_DIR, { recursive: true });
+if (!existsSync(JOB_LOGS_DIR)) mkdirSync(JOB_LOGS_DIR, { recursive: true });
+
+function dayStamp(ts) { return new Date(ts || Date.now()).toISOString().slice(0, 10).replace(/-/g, ''); }
+function jobDayDir(ts) { return join(JOBS_DIR, dayStamp(ts)); }
+function jobFilePath(job) { return join(jobDayDir(job.createdAt), job.id + '.json'); }
+
+function saveJob(job) {
+  try {
+    const dir = jobDayDir(job.createdAt);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    const p = jobFilePath(job);
+    const tmp = p + '.tmp';
+    writeFileSync(tmp, JSON.stringify(job), 'utf8');
+    renameSync(tmp, p);
+  } catch {}
+}
+function deleteJobFile(job) {
+  try { const p = jobFilePath(job); if (existsSync(p)) unlinkSync(p); } catch {}
+}
+// 按 id 从磁盘账本找（取走后内存已删，但 idem_key 仍要能命中旧结果）
+function loadJobById(id) {
+  if (!existsSync(JOBS_DIR)) return null;
+  try {
+    for (const day of readdirSync(JOBS_DIR)) {
+      const p = join(JOBS_DIR, day, id + '.json');
+      if (existsSync(p)) return JSON.parse(readFileSync(p, 'utf8'));
+    }
+  } catch {}
+  return null;
+}
+function loadAllJobs() {
+  const out = [];
+  if (!existsSync(JOBS_DIR)) return out;
+  try {
+    for (const day of readdirSync(JOBS_DIR)) {
+      const dir = join(JOBS_DIR, day);
+      let st; try { st = statSync(dir); } catch { continue; }
+      if (!st.isDirectory()) continue;
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.json')) continue;
+        try { out.push(JSON.parse(readFileSync(join(dir, f), 'utf8'))); } catch {}
+      }
+    }
+  } catch {}
+  return out;
+}
+function rotateJobs() {
+  const cutoff = Date.now() - JOB_RETENTION_DAYS * 24 * 3600 * 1000;
+  try {
+    for (const day of readdirSync(JOBS_DIR)) {
+      const dir = join(JOBS_DIR, day);
+      let st; try { st = statSync(dir); } catch { continue; }
+      if (st.isDirectory() && st.mtimeMs < cutoff) { try { rmSync(dir, { recursive: true, force: true }); } catch {} }
+    }
+  } catch {}
+}
 
 const jobs = new Map();
-// 结果保留期 24 小时（自 job 结束时刻起算），且只清理已结束的 job，避免长任务的记录被提前扫掉；
-// 清扫是惰性的——只在提交新的 async 任务时顺带执行，不是定时器。
+const idemIndex = new Map(); // conversation + '\u0000' + idem_key -> job id
 const JOB_TTL_MS = 24 * 60 * 60 * 1000;
+
+function parseNdjson(stdout) {
+  let newSessionId = null, finalText = '', usage = null, lastText = '';
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s.startsWith('{')) continue;
+    let ev;
+    try { ev = JSON.parse(s); } catch { continue; }
+    if (ev.type === 'session' && ev.sessionId) newSessionId = ev.sessionId;
+    if (ev.type === 'text' && typeof ev.text === 'string') lastText = ev.text;
+    if (ev.type === 'status' && ev.phase === 'step_end' && ev.usage) usage = ev.usage;
+    if (ev.type === 'final') {
+      if (ev.sessionId) newSessionId = ev.sessionId;
+      if (typeof ev.text === 'string') finalText = ev.text;
+    }
+  }
+  return { session_id: newSessionId, reply: (finalText || lastText || '').trim(), usage };
+}
+
+function isPidAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+// 启动对账：running 一律改写成 interrupted；有退出哨兵就从 stdout 文件恢复结果
+function reconcileJobs() {
+  const all = loadAllJobs();
+  // 按创建时间升序处理：同 idem_key 的索引最终指向最新一条
+  all.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  for (const job of all) {
+    if (job.status === 'running') {
+      const sentinel = job.sentinel && existsSync(job.sentinel) ? readFileSync(job.sentinel, 'utf8') : null;
+      const alive = isPidAlive(job.pid);
+      if (sentinel) {
+        try {
+          const s = JSON.parse(sentinel);
+          const stdout = job.stdout_file && existsSync(job.stdout_file) ? readFileSync(job.stdout_file, 'utf8') : '';
+          const parsed = parseNdjson(stdout);
+          job.status = (s.code === 0 && !s.killed) ? 'done' : 'failed';
+          job.phase = 'recovered';
+          job.result = { ...parsed, code: s.code, killed: s.killed, ms: s.ms, recovered: true };
+        } catch {
+          job.status = 'interrupted'; job.phase = 'interrupted'; job.reason = 'relay_restart';
+        }
+      } else {
+        job.status = 'interrupted';
+        job.phase = 'interrupted';
+        job.reason = 'relay_restart';
+        job.orphaned = alive;
+      }
+      job.finishedAt = Date.now();
+      saveJob(job);
+    }
+    if (job.idem_key) idemIndex.set((job.conversation || '') + '\u0000' + job.idem_key, job.id);
+    if (!job.consumed) jobs.set(job.id, job);
+  }
+  return all.length;
+}
 
 function sweepJobs() {
   const now = Date.now();
   for (const [id, job] of jobs) {
-    if (job.status !== 'running' && now - job.createdAt > JOB_TTL_MS) jobs.delete(id);
+    if (job.status !== 'running' && now - (job.finishedAt || job.createdAt) > JOB_TTL_MS) {
+      jobs.delete(id);
+      if (job.consumed) deleteJobFile(job);
+    }
   }
+  rotateJobs();
 }
 
-function startJob(text, conv) {
+function startJob(text, conv, opts = {}) {
   // 同车道（同 conversation 或同 session）已在跑：直接告诉调用方重试，不生成 job
   if (laneBusy(conv)) return { busy: true };
-  const id = 'job_' + createHash('sha256').update(String(Date.now()) + ':' + Math.random()).digest('hex').slice(0, 16);
-  jobs.set(id, { status: 'running', createdAt: Date.now(), conversation: conv || null });
-  runTask(text, conv)
+  const id = opts.id || ('job_' + createHash('sha256').update(String(Date.now()) + ':' + Math.random()).digest('hex').slice(0, 16));
+  const job = {
+    id, status: 'running', createdAt: Date.now(), finishedAt: null,
+    conversation: conv || null, session_id: null, pid: null,
+    phase: 'running', progress: null, attempt: opts.attempt || 1,
+    idem_key: opts.idem_key || null, consumed: false, result: null,
+    stdout_file: null, sentinel: null,
+  };
+  jobs.set(id, job);
+  if (job.idem_key) idemIndex.set((conv || '') + '\u0000' + job.idem_key, id);
+  saveJob(job);
+  runTask(text, conv, job)
     .then((r) => {
-      // session 回写已由 runTask 内部按代际号处理，这里只落 job 结果
-      jobs.set(id, { status: r.ok ? 'done' : 'failed', createdAt: Date.now(), conversation: conv || null, result: r });
+      Object.assign(job, {
+        status: r.ok ? 'done' : 'failed',
+        finishedAt: Date.now(),
+        phase: r.ok ? 'done' : 'failed',
+        session_id: r.session_id || job.session_id,
+        result: r,
+      });
+      saveJob(job);
       logAccess({ method: 'POST', path: '/muse/v1/say', result: r.ok ? 'ok' : 'failed', mode: 'async', job: id, ms: r.ms, tokens: r.usage && r.usage.totalTokens });
     })
     .catch((e) => {
-      jobs.set(id, { status: 'failed', createdAt: Date.now(), conversation: conv || null, result: { ok: false, error: String(e) } });
+      Object.assign(job, { status: 'failed', finishedAt: Date.now(), phase: 'failed', result: { ok: false, error: String(e) } });
+      saveJob(job);
     });
   return { id };
 }
@@ -421,7 +575,31 @@ const server = createServer(async (req, res) => {
 
     if (p.async === true) {
       sweepJobs();
-      const started = startJob(text, conv);
+      const idemKey = typeof p.idem_key === 'string' ? p.idem_key.trim().slice(0, 128) : '';
+      const retry = p.retry === true;
+      if (idemKey) {
+        const idx = (conv || '') + '\u0000' + idemKey;
+        const existingId = idemIndex.get(idx);
+        const ej = existingId ? (jobs.get(existingId) || loadJobById(existingId)) : null;
+        if (ej) {
+          if (!retry && ej.status === 'running') {
+            return json(res, 202, { status: 'running', job_id: existingId, retry_after_ms: 2000, conversation: conv || null, next: `GET /muse/v1/result/${existingId}`, idempotent: true });
+          }
+          if (!retry && ej.status !== 'running') {
+            // done / failed：返回旧结果；失败带 retryable，不自动重跑
+            return json(res, 200, { status: ej.status, job_id: existingId, ...ej.result, attempt: ej.attempt, retryable: ej.status === 'failed' || undefined, idempotent: true });
+          }
+          if (retry) {
+            const attempt = (ej.attempt || 1) + 1;
+            const startedRetry = startJob(text, conv, { id: existingId, idem_key: idemKey, attempt });
+            if (startedRetry.busy) {
+              return json(res, 409, { error: 'conversation_busy', error_code: 'conversation_busy', retryable: true, retry_after_ms: 2000, conversation: conv || null });
+            }
+            return json(res, 202, { status: 'running', job_id: existingId, attempt, retry_after_ms: 2000, conversation: conv || null, next: `GET /muse/v1/result/${existingId}` });
+          }
+        }
+      }
+      const started = startJob(text, conv, idemKey ? { idem_key: idemKey } : {});
       if (started.busy) {
         return json(res, 409, { error: 'conversation_busy', error_code: 'conversation_busy', retryable: true, retry_after_ms: 2000, conversation: conv || null });
       }
@@ -454,9 +632,19 @@ const server = createServer(async (req, res) => {
     if (job.status === 'running') {
       return json(res, 202, { status: 'running', job_id: id, retry_after_ms: 2000, elapsed_ms: Date.now() - job.createdAt });
     }
-    // 取走即删：结果只交付一次
-    jobs.delete(id);
-    return json(res, 200, { status: job.status, job_id: id, conversation: job.conversation, ...job.result });
+    // consume 缺省 1（取走即删，旧客户端语义不变）；显式 consume=0 才保留
+    const consume = url.searchParams.get('consume') !== '0';
+    const payload = {
+      status: job.status, job_id: id, conversation: job.conversation,
+      ...job.result, reason: job.reason, orphaned: job.orphaned, attempt: job.attempt,
+    };
+    if (consume) {
+      jobs.delete(id);
+      job.consumed = true;
+      // 有 idem_key 的账本保留（供幂等重发），其余取走即删盘
+      if (job.idem_key) saveJob(job); else deleteJobFile(job);
+    }
+    return json(res, 200, payload);
   }
 
   if (req.method === 'POST' && path === '/muse/v1/reset') {
@@ -476,6 +664,11 @@ const server = createServer(async (req, res) => {
   return json(res, 404, { error: 'not_found' });
 });
 
+// 启动对账（running -> interrupted / 哨兵恢复）+ 60 秒定时清扫与轮转
+const recoveredJobs = reconcileJobs();
+const sweeper = setInterval(sweepJobs, 60 * 1000);
+if (sweeper.unref) sweeper.unref();
+
 server.listen(PORT, '127.0.0.1', () => {
   console.log(JSON.stringify({
     ts: new Date().toISOString(),
@@ -486,6 +679,7 @@ server.listen(PORT, '127.0.0.1', () => {
     workdir: WORK_DIR,
     timeout_ms: TASK_TIMEOUT_ENABLED ? TASK_TIMEOUT_MS : 0,
     max_concurrency: MAX_CONCURRENCY,
+    recovered_jobs: recoveredJobs,
     sessions: Object.keys(sessions).length,
   }));
 });
