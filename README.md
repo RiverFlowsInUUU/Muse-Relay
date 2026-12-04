@@ -211,7 +211,8 @@ curl.exe -s -H "Authorization: Bearer $tok" "$base/muse/v1/result/<job_id>"
 1. **同步调用会超时假死**：客户端等不住 → 误判"连不上" → 重发 → 排队再跑一遍。
    一律异步。
 2. **默认不设任务上限**：`MUSE_RELAY_TIMEOUT_MS=0`（默认）时 relay 不挂计时器；
-   显式设正数才恢复 `SIGKILL` 硬上限。异步结果保留 24 小时（自 job 结束起算）。
+   显式设正数才恢复硬上限，超时对**整棵进程树** `taskkill /T /F`（结果带 `tree_killed` /
+   `child_pids`）。异步结果保留 24 小时（自 job 结束起算）。
 3. **锁屏挡桌面输入**：命令行能跑，但 SendKeys / 点击 / 截图在锁屏会话里无效。
    注销则全断。
 4. **任务是串行的**：并发提交只是把等待时间叠高，不会更快。

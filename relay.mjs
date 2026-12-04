@@ -14,7 +14,7 @@
 //   ENV_TOKEN_KEY          不建议：用环境变量直接给令牌（优先于 <HOME>/token 文件；还是文件好）
 
 import { createServer } from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync } from 'node:fs';
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
@@ -165,9 +165,44 @@ function readBody(req) {
 
 let queue = Promise.resolve();
 
+// 递归收集某个 PID 的全部子孙 PID（只读，PowerShell 查询 Win32_Process）。
+// 仅超时路径调用，spawnSync 阻塞几百毫秒可接受。
+function listTreePids(rootPid) {
+  const script = [
+    `$root = ${Number(rootPid)};`,
+    '$all = Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId;',
+    '$out = New-Object System.Collections.Generic.List[int];',
+    '$q = New-Object System.Collections.Generic.Queue[int]; $q.Enqueue($root);',
+    'while ($q.Count -gt 0) { $p = $q.Dequeue(); foreach ($c in $all) { if ([int]$c.ParentProcessId -eq $p) { $out.Add([int]$c.ProcessId); $q.Enqueue([int]$c.ProcessId) } } }',
+    "[string]::Join(',', $out)",
+  ].join(' ');
+  try {
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      windowsHide: true, encoding: 'utf8', timeout: 5000,
+    });
+    if (r.status !== 0 || !r.stdout) return [];
+    return r.stdout.trim().split(',').filter(Boolean).map(Number);
+  } catch { return []; }
+}
+
+// 杀整棵进程树：先记录子孙 PID，再 taskkill /T /F。返回是否成功。
+function killTree(rootPid) {
+  const pids = listTreePids(rootPid);
+  try {
+    const r = spawnSync('taskkill', ['/T', '/F', '/PID', String(rootPid)], {
+      windowsHide: true, encoding: 'utf8', timeout: 10000,
+    });
+    return { ok: r.status === 0, pids, out: (r.stdout || '').trim().slice(0, 500), err: (r.stderr || '').trim().slice(0, 500) };
+  } catch (e) {
+    return { ok: false, pids, out: '', err: String(e && e.message || e).slice(0, 500) };
+  }
+}
+
 function runTask(text, sessionId) {
+  const queuedAt = Date.now();
   const job = () => new Promise((resolve) => {
     const started = Date.now();
+    const queued_ms = Math.max(0, started - queuedAt);
     // 任务文本必须走 stdin：Windows 下命令行参数按系统代码页编码，非 ASCII 会变成 '?'
     const args = [DSH_BIN, '--profile', 'headless', '--json', '--approval-policy', 'never'];
     if (sessionId) args.push('--session-id', sessionId);
@@ -188,14 +223,24 @@ function runTask(text, sessionId) {
     let stderr = '';
     let killed = false;
     const cap = 4 * 1024 * 1024;
-    // 仅当显式配置了正数上限时才挂计时器；默认不挂，任务不会被 relay 掐死
+    let treeKilled = false;
+    let childPids = [];
+    // 仅当显式配置了正数上限时才挂计时器；默认不挂，任务不会被 relay 掐死。
+    // 超时走整棵进程树：taskkill /T /F，否则孙进程（powershell 里的实际动作）会继续跑。
     const timer = TASK_TIMEOUT_ENABLED
-      ? setTimeout(() => { killed = true; try { child.kill('SIGKILL'); } catch {} }, TASK_TIMEOUT_MS)
+      ? setTimeout(() => {
+          killed = true;
+          const kt = killTree(child.pid);
+          treeKilled = kt.ok;
+          childPids = kt.pids;
+          // 兜底：taskkill 失败时至少杀掉直接子进程，避免 close 永不触发把队列挂死
+          if (!kt.ok) { try { child.kill('SIGKILL'); } catch {} }
+        }, TASK_TIMEOUT_MS)
       : null;
 
     child.stdout.on('data', (d) => { if (stdout.length < cap) stdout += d.toString('utf8'); });
     child.stderr.on('data', (d) => { if (stderr.length < cap) stderr += d.toString('utf8'); });
-    child.on('error', (err) => { clearTimeout(timer); resolve({ ok: false, error: String(err?.message || err), ms: Date.now() - started }); });
+    child.on('error', (err) => { clearTimeout(timer); resolve({ ok: false, error: String(err?.message || err), ms: Date.now() - started, queued_ms, tree_killed: treeKilled, child_pids: childPids }); });
 
     child.on('close', (code) => {
       clearTimeout(timer);
@@ -226,6 +271,10 @@ function runTask(text, sessionId) {
         diagnostics: killed ? '任务超过 relay 超时上限，已终止' : '',
         stderr: stderr.trim().slice(0, 2000),
         ms: Date.now() - started,
+        queued_ms,
+        child_pid: child.pid,
+        tree_killed: treeKilled,
+        child_pids: childPids,
       });
     });
   });
